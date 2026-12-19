@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleIdentifier</key>
+  <string>ai.universitypapers.capture</string>
+  <key>CFBundleName</key>
+  <string>Unipapers Capture</string>
+  <key>CFBundleDisplayName</key>
+  <string>Unipapers Capture</string>
+  <key>CFBundleExecutable</key>
+  <string>UnipapersCapture</string>
+  <key>CFBundlePackageType</key>
+  <string>APPL</string>
+  <key>CFBundleShortVersionString</key>
+  <string>0.1</string>
+  <key>CFBundleVersion</key>
+  <string>1</string>
+  <key>LSMinimumSystemVersion</key>
+  <string>13.0</string>
+  <key>LSUIElement</key>
+  <true/>
+  <key>NSSupportsAutomaticTermination</key>
+  <false/>
+  <key>NSSupportsSuddenTermination</key>
+  <false/>
+  <key>NSMicrophoneUsageDescription</key>
+  <string>Unipapers Capture uses the microphone so you can talk your ideas and have them turned into papers.</string>
+  <key>NSSpeechRecognitionUsageDescription</key>
+  <string>Unipapers Capture uses speech recognition to transcribe what you say into text.</string>
+</dict>
+</plist>

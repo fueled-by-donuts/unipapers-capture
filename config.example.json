@@ -1,0 +1,4 @@
+{
+  "t3Bin": "/path/to/t3",
+  "projectPath": "/path/to/the/project/that/should/receive/each/capture"
+}
