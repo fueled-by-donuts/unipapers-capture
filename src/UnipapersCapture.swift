@@ -99,6 +99,8 @@ final class CaptureController: NSObject, NSTextViewDelegate {
     private var task: SFSpeechRecognitionTask?
     private var isRecording = false
     private var baseText = ""
+    /// Bumped on Clear so late recognizer results cannot refill the text.
+    private var session = 0
     private var sent = false   // one send per popup: a second ⌘Return must not start a second thread
 
     override init() {
@@ -496,6 +498,11 @@ final class CaptureController: NSObject, NSTextViewDelegate {
     @objc func closeWindow() { close() }
 
     @objc private func clear() {
+        session += 1
+        task?.cancel()
+        task = nil
+        stopRecording()
+        baseText = ""
         textView.string = ""
         refreshPlaceholder()
         setStatus("Cleared.")
@@ -538,6 +545,8 @@ final class CaptureController: NSObject, NSTextViewDelegate {
             guard let rec, rec.isAvailable else { setStatus("Speech recognizer unavailable."); return }
 
             baseText = textView.string
+            session += 1
+            let id = session
             let inputNode = engine.inputNode
             let format = inputNode.outputFormat(forBus: 0)
             inputNode.installTap(onBus: 0, bufferSize: 1024, format: format) { buffer, _ in
@@ -547,7 +556,7 @@ final class CaptureController: NSObject, NSTextViewDelegate {
             try engine.start()
 
             task = rec.recognitionTask(with: req) { [weak self] result, error in
-                guard let self else { return }
+                guard let self, id == self.session else { return }
                 if let result {
                     let text = result.bestTranscription.formattedString
                     DispatchQueue.main.async {
