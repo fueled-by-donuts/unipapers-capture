@@ -101,6 +101,8 @@ final class CaptureController: NSObject, NSTextViewDelegate {
     private var baseText = ""
     /// Bumped on Clear so late recognizer results cannot refill the text.
     private var session = 0
+    private var justSent = false   // a send went through: the next close() empties the box for the next idea
+    private let idleStatus = "⌘U to talk · ⌘Return to send · Esc to close"
     private var sent = false   // one send per popup: a second ⌘Return must not start a second thread
 
     override init() {
@@ -211,6 +213,7 @@ final class CaptureController: NSObject, NSTextViewDelegate {
         window.isOpaque = false
         window.backgroundColor = .clear
         window.level = .floating
+        window.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary]
         window.isReleasedWhenClosed = false
         window.standardWindowButton(.miniaturizeButton)?.isHidden = true
         window.standardWindowButton(.zoomButton)?.isHidden = true
@@ -424,6 +427,7 @@ final class CaptureController: NSObject, NSTextViewDelegate {
     /// After Send: make it plain that an AI agent is now writing the paper.
     func showAIWriting() {
         sent = true
+        justSent = true
         refreshPlaceholder()
         statePill.stringValue = "AI WRITING"
         setStateDot(violet)
@@ -491,7 +495,15 @@ final class CaptureController: NSObject, NSTextViewDelegate {
 
     func close() {
         stopRecording()
+        if justSent {   // the idea is on its way: don't leave it in the box to be sent twice
+            justSent = false
+            session += 1
+            baseText = ""
+            textView.string = ""
+        }
         resetMotion()
+        setRecordingUI(false)   // pill back to READY (resetMotion alone left "AI WRITING" up)
+        setStatus(idleStatus)
         window.orderOut(nil)
     }
 
