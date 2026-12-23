@@ -95,9 +95,19 @@ final class CaptureController: NSObject, NSTextViewDelegate {
 
     private var recognizer: SFSpeechRecognizer?
     private var audioEngine: AVAudioEngine?
-    private var request: SFSpeechAudioBufferRecognitionRequest?
+    // The audio thread appends to the current request while the main thread swaps it, so access goes through a lock.
+    private let requestLock = NSLock()
+    private var _request: SFSpeechAudioBufferRecognitionRequest?
+    private var request: SFSpeechAudioBufferRecognitionRequest? {
+        get { requestLock.lock(); defer { requestLock.unlock() }; return _request }
+        set { requestLock.lock(); defer { requestLock.unlock() }; _request = newValue }
+    }
     private var task: SFSpeechRecognitionTask?
     private var isRecording = false
+    var isDictating: Bool { isRecording }
+    /// Test hook: UNIPAPERS_TEST_AUDIO=/path/file.aiff feeds that file in real time instead of the microphone.
+    private var feedStop = false
+    private let testAudio = ProcessInfo.processInfo.environment["UNIPAPERS_TEST_AUDIO"]
     private var baseText = ""
     /// Bumped on Clear so late recognizer results cannot refill the text.
     private var session = 0
@@ -378,7 +388,10 @@ final class CaptureController: NSObject, NSTextViewDelegate {
         refreshPlaceholder()
     }
 
-    func textDidChange(_ notification: Notification) { refreshPlaceholder() }
+    func textDidChange(_ notification: Notification) {
+        refreshPlaceholder()
+        if isRecording { startTask() }   // the user typed or pasted while talking: keep it, dictate after it
+    }
 
     func refreshPlaceholder() {
         placeholder.isHidden = !textView.string.isEmpty
@@ -528,7 +541,7 @@ final class CaptureController: NSObject, NSTextViewDelegate {
         if isRecording { stopRecording() } else { startRecording() }
     }
 
-    private func startRecording() {
+    func startRecording() {
         let speech = SFSpeechRecognizer.authorizationStatus()
         if speech != .authorized {
             setStatus("Asking for speech permission…")
@@ -540,6 +553,7 @@ final class CaptureController: NSObject, NSTextViewDelegate {
             }
             return
         }
+        if testAudio != nil { beginAudio(); return }
         AVCaptureDevice.requestAccess(for: .audio) { granted in
             DispatchQueue.main.async {
                 guard granted else { self.setStatus("Microphone permission denied — System Settings → Privacy & Security."); return }
@@ -551,38 +565,24 @@ final class CaptureController: NSObject, NSTextViewDelegate {
     private func beginAudio() {
         do {
             let engine = AVAudioEngine()
-            let req = SFSpeechAudioBufferRecognitionRequest()
-            req.shouldReportPartialResults = true
             let rec = SFSpeechRecognizer(locale: Locale(identifier: "en-US"))
             guard let rec, rec.isAvailable else { setStatus("Speech recognizer unavailable."); return }
-
-            baseText = textView.string
-            session += 1
-            let id = session
-            let inputNode = engine.inputNode
-            let format = inputNode.outputFormat(forBus: 0)
-            inputNode.installTap(onBus: 0, bufferSize: 1024, format: format) { buffer, _ in
-                req.append(buffer)
-            }
-            engine.prepare()
-            try engine.start()
-
-            task = rec.recognitionTask(with: req) { [weak self] result, error in
-                guard let self, id == self.session else { return }
-                if let result {
-                    let text = result.bestTranscription.formattedString
-                    DispatchQueue.main.async {
-                        let joined = self.baseText.isEmpty ? text : self.baseText + " " + text
-                        self.textView.string = joined
-                        self.refreshPlaceholder()
-                    }
+            recognizer = rec
+            // Audio goes to whichever request is current, so a new request can take over without touching the audio.
+            if testAudio != nil {
+                feedFile(testAudio!)
+            } else {
+                let inputNode = engine.inputNode
+                let format = inputNode.outputFormat(forBus: 0)
+                inputNode.installTap(onBus: 0, bufferSize: 1024, format: format) { [weak self] buffer, _ in
+                    self?.request?.append(buffer)
                 }
-                if error != nil || (result?.isFinal ?? false) {
-                    DispatchQueue.main.async { self.stopRecording() }
-                }
+                engine.prepare()
+                try engine.start()
             }
-            audioEngine = engine; request = req; recognizer = rec
+            audioEngine = engine
             isRecording = true
+            startTask()
             setRecordingUI(true)
             setStatus("Listening… talk, then press ⌘U or Stop.")
         } catch {
@@ -590,12 +590,61 @@ final class CaptureController: NSObject, NSTextViewDelegate {
         }
     }
 
+    /// Start a recognition request on the running audio. What is in the box now is the base; results go after it.
+    private func startTask() {
+        guard let rec = recognizer else { return }
+        task?.cancel()
+        request?.endAudio()
+        baseText = textView.string
+        session += 1
+        let id = session
+        let req = SFSpeechAudioBufferRecognitionRequest()
+        req.shouldReportPartialResults = true
+        request = req
+        task = rec.recognitionTask(with: req) { [weak self] result, error in
+            DispatchQueue.main.async {
+                guard let self, id == self.session else { return }   // a newer request, or Clear, owns the box now
+                if let result { self.applyDictation(result.bestTranscription.formattedString) }
+                if error != nil || (result?.isFinal ?? false) { self.stopRecording() }
+            }
+        }
+    }
+
+    /// Replace only the dictated tail, so the caret and anything typed before it stay where they are.
+    private func applyDictation(_ text: String) {
+        let ns = textView.string as NSString
+        let start = min((baseText as NSString).length, ns.length)
+        let tail = baseText.isEmpty ? text : " " + text
+        textView.textStorage?.replaceCharacters(in: NSRange(location: start, length: ns.length - start), with: tail)
+        refreshPlaceholder()
+    }
+
+    private func feedFile(_ path: String) {
+        guard let file = try? AVAudioFile(forReading: URL(fileURLWithPath: path)) else { setStatus("Test audio unreadable"); return }
+        let format = file.processingFormat
+        let frames: AVAudioFrameCount = 4096
+        let interval = Double(frames) / format.sampleRate
+        let queue = DispatchQueue(label: "test-audio")
+        var next = DispatchTime.now()
+        feedStop = false
+        func pump() {
+            guard !self.feedStop, file.framePosition < file.length,
+                  let buf = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: frames) else { return }
+            try? file.read(into: buf, frameCount: frames)
+            self.request?.append(buf)
+            next = next + interval
+            queue.asyncAfter(deadline: next, execute: pump)
+        }
+        queue.async(execute: pump)
+    }
+
     private func stopRecording() {
         guard isRecording || audioEngine != nil else { return }
         isRecording = false
+        feedStop = true
         task?.finish()
         task = nil
-        if let engine = audioEngine {
+        if let engine = audioEngine, testAudio == nil {
             engine.inputNode.removeTap(onBus: 0)
             engine.stop()
         }
@@ -770,6 +819,40 @@ if let i = CommandLine.arguments.firstIndex(of: "--render"), i + 1 < CommandLine
     ok = ok && wroteAI
     print(String(format: "CaptureController init %.1f ms", initMs))
     exit(ok ? 0 : 1)
+}
+
+// `UnipapersCapture --dictation-test LOG`: with UNIPAPERS_TEST_AUDIO set, dictate that file through the real
+// controller, type into the box mid-way, and log the state every 5 s. Needs Speech permission; no hotkeys, no mic.
+if let i = CommandLine.arguments.firstIndex(of: "--dictation-test"), i + 1 < CommandLine.arguments.count {
+    let logPath = CommandLine.arguments[i + 1]
+    let app = NSApplication.shared
+    app.setActivationPolicy(.accessory)
+    FileManager.default.createFile(atPath: logPath, contents: nil)
+    let out = FileHandle(forWritingAtPath: logPath)!
+    let t0 = Date()
+    func log(_ s: String) { out.write(String(format: "[%5.1fs] %@\n", Date().timeIntervalSince(t0), s).data(using: .utf8)!) }
+    let c = CaptureController()
+    log("speech authorization = \(SFSpeechRecognizer.authorizationStatus().rawValue) (3 = authorized)")
+    DispatchQueue.main.async { c.startRecording() }
+    var typed = false, cleared = false
+    let clearAt = Double(ProcessInfo.processInfo.environment["UNIPAPERS_TEST_CLEAR_AT"] ?? "")
+    Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { _ in
+        let elapsed = Date().timeIntervalSince(t0)
+        if elapsed > 20 && !typed && c.isDictating {
+            typed = true
+            c.textView.insertText("[TYPED] ", replacementRange: NSRange(location: 0, length: 0))
+            log("typed '[TYPED] ' at the start of the box")
+        }
+        if let clearAt, elapsed > clearAt, !cleared {
+            cleared = true
+            c.clearButton.performClick(nil)
+            log("clicked Clear")
+        }
+        let t = c.textView.string
+        log("dictating=\(c.isDictating) chars=\(t.count) typedKept=\(t.contains("[TYPED]")) status=\(c.statusLabel.stringValue) tail=\"\(t.suffix(50))\"")
+        if elapsed > Double(ProcessInfo.processInfo.environment["UNIPAPERS_TEST_SECONDS"] ?? "180")! { log("done"); exit(0) }
+    }
+    app.run()
 }
 
 let app = NSApplication.shared
